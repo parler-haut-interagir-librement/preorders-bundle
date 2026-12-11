@@ -1,0 +1,23 @@
+<!-- phil-dev source-sha256=0c96cdfebd431d5d6ee53ac01cfaa6c9b53a6225cd46131e59d6d57fca827208 -->
+# Configuration
+
+```yaml
+# config/packages/phil_preorders.yaml
+phil_preorders:
+    enabled: true
+    store: doctrine
+    connection: default
+    stock_commitment: on_balance
+    notice_period: P7D
+```
+
+| Option | Défaut | Rôle |
+|---|---|---|
+| `enabled` | `true` | Inscrit les services du bundle. |
+| `store` | `doctrine` | Où sont gardées les sorties et les précommandes : `doctrine`, ou `memory` pour les tests. |
+| `connection` | `default` | La connexion Doctrine DBAL des tables. |
+| `stock_commitment` | `on_balance` | Quand une précommande retient son stock : `on_order`, dès qu'elle est passée, ou `on_balance`, une fois payée en entier. |
+| `notice_period` | `P7D` | Le délai entre l'avis de sortie et l'appel du solde, une durée ISO 8601 : une semaine par défaut, pour que l'acheteur puisse se retirer avant d'être débité ; `PT0S` au lot suivant. |
+
+L'acompte ne se configure pas : il est donné avec chaque précommande, sous la forme d'un `Deposit` de
+phil/commerce-bundle (`Deposit::none()`, `Deposit::share(2_000)` pour 20 %).

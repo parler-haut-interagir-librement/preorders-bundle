@@ -1,0 +1,39 @@
+# Changelog
+
+[Français](CHANGELOG.fr.md)
+
+All notable changes to `phil/preorders-bundle` will be documented in this file.
+
+Updates should follow the [Keep a CHANGELOG](https://keepachangelog.com/) principles.
+
+## 0.1.0-alpha - 2026-12-11
+
+### Added
+
+- Releases announced with an estimated date and an optional lock time; `postpone()`, which moves the lock with the
+  date when needed and dispatches `ReleasePostponed`; `lock()`; a release given up cancels its open pre-orders.
+- Pre-orders: the lines of a placed order of phil/commerce-bundle, each delivered on purchase or on release, one
+  release per order and 100 lines at most; the deferred sale of the order opened in the core with the pre-order policy
+  and the deposit given; `change()` until the lock, `withdraw()` until billed, `mayDeliver()`.
+- `Preorders::release()`, which brings the release out once and bills its open pre-orders in batches of 1 to 1,000, the
+  earliest placed first: the balance called in the core, or the pre-order lapsed when its deposit was never paid;
+  `phil:preorders:release`, with `--batch` and `--cancel`.
+- The release notice: before any balance is called, every buyer of the release is told, through `ReleaseNoticeDue`
+  (`Preorder::notice()`, `noticedAt()`); a pre-order is never billed without it, and the balance waits for the
+  configured `notice_period`, an ISO 8601 duration, a week by default (`Preorders::DEFAULT_NOTICE_PERIOD`, `P7D`),
+  during which the buyer may withdraw; `PT0S` bills at the next batch.
+- The price guarantee: the order's total when placed is the price guaranteed (`announcedTotal()`). The lowest total
+  holds only for what was already ordered: a change before the lock lowers the price guaranteed when what was ordered
+  costs less, and what the buyer adds, a new line or more units, is added to it at its price then, its share of the new
+  total (`Preorder::addedUnits()`).
+- `DeferredBilling::guaranteePrice()`: the price guaranteed is handed to the deferred sale of phil/commerce-bundle when
+  a pre-order is placed and after each change, so that the core itself never asks more than it
+  (`DeferredSales::guaranteePrice()`); `Preorders::amountDue()` and `DeferredBilling::amountDue()` ask what the core
+  asks, and the deposit, too, is never above the price guaranteed. A port of your own implements it.
+- The events `PreorderPlaced`, `PreorderWithdrawn`, `PreorderBilled`, `PreorderLapsed`, `PreorderCancelled`,
+  `ReleaseOut` and `ReleasePostponed`, without personal data.
+- The stores: Doctrine DBAL, in two tables added to the schema of the ORM, and in memory.
+- The configuration `phil_preorders`: `store`, `connection`, `stock_commitment` and `notice_period`.
+- `phil/commerce-bundle` ^0.5.6.
+- The documentation in `doc/`, one file per topic, indexed by the README, with its French twin.
+- `CONTRIBUTING.md`, `SECURITY.md` and `CODE_OF_CONDUCT.md`, each with its French twin beside it.
