@@ -64,14 +64,26 @@ final class CopyingStore implements PreorderStore
     }
 
     #[Override]
-    public function unnoticedPreorders(string $releaseKey, int $limit): array
+    public function unnoticedPreorders(string $releaseKey, DateTimeImmutable $requestedBy, int $limit): array
     {
-        return $this->kept->unnoticedPreorders($releaseKey, $limit);
+        return $this->kept->unnoticedPreorders($releaseKey, $requestedBy, $limit);
     }
 
     #[Override]
     public function noticedPreorders(string $releaseKey, DateTimeImmutable $noticedBy, int $limit): array
     {
         return $this->kept->noticedPreorders($releaseKey, $noticedBy, $limit);
+    }
+
+    #[Override]
+    public function unconfirmedCancellations(string $releaseKey, DateTimeImmutable $dueBy, int $limit): array
+    {
+        return $this->kept->unconfirmedCancellations($releaseKey, $dueBy, $limit);
+    }
+
+    #[Override]
+    public function unconfirmedBillings(string $releaseKey, DateTimeImmutable $dueBy, int $limit): array
+    {
+        return $this->kept->unconfirmedBillings($releaseKey, $dueBy, $limit);
     }
 }

@@ -59,9 +59,9 @@ final class InMemoryPreorderStore implements PreorderStore
     }
 
     #[Override]
-    public function unnoticedPreorders(string $releaseKey, int $limit): array
+    public function unnoticedPreorders(string $releaseKey, DateTimeImmutable $requestedBy, int $limit): array
     {
-        return $this->open($releaseKey, $limit, static fn (Preorder $preorder): bool => !$preorder->noticedAt() instanceof DateTimeImmutable);
+        return $this->open($releaseKey, $limit, static fn (Preorder $preorder): bool => $preorder->awaitsNotice() && ($preorder->noticeRequestedAt() ?? $requestedBy) <= $requestedBy);
     }
 
     #[Override]
@@ -70,10 +70,35 @@ final class InMemoryPreorderStore implements PreorderStore
         return $this->open($releaseKey, $limit, static fn (Preorder $preorder): bool => $preorder->noticedAt() instanceof DateTimeImmutable && $preorder->noticedAt() <= $noticedBy);
     }
 
+    #[Override]
+    public function unconfirmedCancellations(string $releaseKey, DateTimeImmutable $dueBy, int $limit): array
+    {
+        return $this->due($releaseKey, $dueBy, $limit, static fn (Preorder $preorder): ?DateTimeImmutable => $preorder->cancellationDueAt());
+    }
+
+    #[Override]
+    public function unconfirmedBillings(string $releaseKey, DateTimeImmutable $dueBy, int $limit): array
+    {
+        return $this->due($releaseKey, $dueBy, $limit, static fn (Preorder $preorder): ?DateTimeImmutable => $preorder->billingDueAt());
+    }
+
     public function reset(): void
     {
         $this->releases = [];
         $this->preorders = [];
+    }
+
+    /**
+     * @param callable(Preorder): ?DateTimeImmutable $dueAt
+     *
+     * @return list<string>
+     */
+    private function due(string $releaseKey, DateTimeImmutable $dueBy, int $limit, callable $dueAt): array
+    {
+        $due = array_filter($this->preorders, static fn (Preorder $preorder): bool => $preorder->releaseKey === $releaseKey && $dueAt($preorder) instanceof DateTimeImmutable && $dueAt($preorder) <= $dueBy);
+        usort($due, static fn (Preorder $a, Preorder $b): int => [$dueAt($a), $a->orderNumber] <=> [$dueAt($b), $b->orderNumber]);
+
+        return \array_slice(array_map(static fn (Preorder $preorder): string => $preorder->orderNumber, $due), 0, $limit);
     }
 
     /**

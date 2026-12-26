@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=e78539b343aeaeee0671d006f685ab67e11d6060330c0e426fbd1fbbbe3a672f -->
+<!-- phil-dev source-sha256=fd96bac6817d0a56c47af6053ff14af0e65cbcc5e16a7e6842fa0fd63313f978 -->
 # Journal des modifications
 
 [English](CHANGELOG.md)
@@ -6,6 +6,59 @@
 Tous les changements notables de `phil/preorders-bundle` seront consignés dans ce fichier.
 
 Les mises à jour devraient suivre les principes de [Keep a CHANGELOG](https://keepachangelog.com/).
+
+## 0.4.0-alpha - 2026-12-26
+
+La [mise à niveau](UPGRADE.fr.md) dit ce qu'une application change.
+
+### Ajouté
+
+- `Preorders::confirmNotice()` : l'application confirme qu'un acheteur est avisé de la sortie, ce qui fait partir le
+  délai d'avis. `Preorder::noticeRequestedAt()`, `requestNotice()` et `awaitsNotice()`.
+- `Preorders::confirmCancellation()` : l'application confirme qu'elle a pris en charge une précommande annulée,
+  remboursement compris. `Preorder::cancellationDueAt()`, `awaitsCancellationNotice()`, `retryCancellationNotice()` et
+  `confirmCancellation()`.
+- `Preorders::confirmBilling()` : l'application confirme qu'elle a pris en charge une précommande facturée, débit
+  compris, ou expirée. `Preorder::billingDueAt()`, `awaitsBillingNotice()`, `retryBillingNotice()` et
+  `confirmBilling()`.
+- La configuration `notice_retry`, une heure par défaut : combien de temps un avis, ou une précommande facturée, expirée
+  ou annulée, attend d'être confirmé avant que son événement ne parte de nouveau.
+- Le port `Application\Port\UnitOfWork`, avec `DoctrineUnitOfWork`.
+
+### Modifié
+
+- **Rupture.** Une précommande n'est facturée qu'une fois son avis confirmé : une application qui n'appelle pas
+  `confirmNotice()` ne facture personne, et se fait redemander les mêmes avis.
+- **Rupture.** La table `phil_preorders_preorders` gagne les colonnes `notice_requested_at`,
+  `cancellation_due_at` et `billing_due_at` : générez une migration (`doctrine:migrations:diff`).
+- **Rupture.** `PreorderCancelled` part de nouveau tant que `confirmCancellation()` n'est pas appelée : un écouteur
+  rembourse une fois par paiement, puis confirme.
+- **Rupture.** `PreorderBilled` et `PreorderLapsed` partent de nouveau tant que `confirmBilling()` n'est pas appelée : un
+  écouteur débite une fois par numéro de commande, puis confirme. Les précommandes facturées ou expirées avant la mise à
+  niveau ne sont pas annoncées de nouveau.
+- **Rupture.** `PreorderStore` gagne `unconfirmedCancellations()` et `unconfirmedBillings()` : un magasin à vous les
+  implémente.
+- **Rupture.** `Preorders` prend un `UnitOfWork` comme troisième argument, et `PreorderStore::unnoticedPreorders()`
+  l'heure de la dernière demande comme deuxième.
+- Accepte `phil/commerce-bundle` 0.7, la version mineure qu'ouvre sa branche principale, ainsi que 0.6.
+
+### Corrigé
+
+- Une annulation dont l'écouteur a échoué, ou dont le processus s'est arrêté avant le départ de l'événement, est
+  annoncée de nouveau : la précommande était déjà annulée, un second `Preorders::cancel()` la sautait, et son acheteur
+  n'était jamais remboursé. Un échec n'arrête plus les autres précommandes du lot.
+- Une précommande facturée ou expirée dont l'écouteur a échoué, ou dont le processus s'est arrêté avant le départ de
+  l'événement, est annoncée de nouveau : le solde était appelé, mais son acheteur n'était jamais débité. Un échec
+  n'arrête plus les autres précommandes du lot.
+
+### Sécurité
+
+- `phil:preorders:release` enregistre le solde qu'elle appelle. La vente différée ne changeait qu'en mémoire alors que
+  la précommande était écrite comme facturée : le solde n'était jamais demandé, et les biens pouvaient partir au prix de
+  l'acompte. Avec `--cancel`, ou un acompte jamais payé, la vente restait ouverte et gardait son stock. Chaque
+  précommande est maintenant écrite avec sa vente dans une seule transaction.
+- Un acheteur dont l'avis de sortie a échoué n'est plus débité sans lui : la précommande était marquée avisée avant la
+  remise de l'avis, et un second passage la sautait. Un échec n'arrête plus les autres avis du lot.
 
 ## 0.3.0-alpha - 2026-12-18
 

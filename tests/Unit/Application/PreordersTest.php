@@ -30,13 +30,16 @@ use Phil\PreordersBundle\Domain\PreorderLine;
 use Phil\PreordersBundle\Domain\PreorderState;
 use Phil\PreordersBundle\Domain\ReleaseState;
 use Phil\PreordersBundle\Tests\Fixtures\CopyingStore;
+use Phil\PreordersBundle\Tests\Fixtures\DirectUnitOfWork;
 use Phil\PreordersBundle\Tests\Fixtures\Orders;
 use Phil\PreordersBundle\Tests\Fixtures\RecordingBilling;
 use Phil\PreordersBundle\Tests\Fixtures\RecordingDispatcher;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 use Symfony\Component\Clock\MockClock;
+use Throwable;
 
 #[CoversClass(Preorders::class)]
 #[CoversClass(PreorderEvent::class)]
@@ -64,7 +67,12 @@ final class PreordersTest extends TestCase
         $this->billing = new RecordingBilling();
         $this->clock = new MockClock('2026-12-01 10:00:00', 'UTC');
         $this->dispatcher = new RecordingDispatcher();
-        $this->preorders = new Preorders($this->store, $this->billing, $this->clock, $this->dispatcher, new DateInterval('PT0S'));
+        $this->preorders = new Preorders($this->store, $this->billing, new DirectUnitOfWork(), $this->clock, $this->dispatcher, new DateInterval('PT0S'));
+        $this->dispatcher->listener = function (object $event): void {
+            if ($event instanceof ReleaseNoticeDue) {
+                $this->preorders->confirmNotice($event->orderNumber);
+            }
+        };
     }
 
     public function testFromTheAnnouncementToTheBilling(): void
@@ -339,6 +347,359 @@ final class PreordersTest extends TestCase
         self::assertEquals([new PreorderCancelled('1', 'deck', new DateTimeImmutable('2026-12-01 10:00:00 UTC'))], $this->dispatcher->events);
     }
 
+    public function testTheCancellationWhoseListenerFailedIsToldAgainAtTheNextCall(): void
+    {
+        $preorders = $this->told('1', '2', '3');
+        $this->dispatcher->events = [];
+        $failure = new RuntimeException('The payment provider is down.');
+        $this->dispatcher->listener = static function (object $event) use ($preorders, $failure): void {
+            if ($event instanceof PreorderCancelled) {
+                match ($event->orderNumber) {
+                    '1' => throw $failure,
+                    '3' => throw new RuntimeException('Another failure.'),
+                    default => $preorders->confirmCancellation($event->orderNumber),
+                };
+            }
+        };
+
+        try {
+            $preorders->cancel('deck');
+            self::fail('The failure of the listener was hidden.');
+        } catch (RuntimeException $runtimeException) {
+            self::assertSame($failure, $runtimeException);
+        }
+
+        $cancelledAt = $this->clock->now();
+        self::assertEquals([
+            new PreorderCancelled('1', 'deck', $cancelledAt),
+            new PreorderCancelled('2', 'deck', $cancelledAt),
+            new PreorderCancelled('3', 'deck', $cancelledAt),
+        ], $this->dispatcher->events);
+
+        $this->dispatcher->events = [];
+        $this->dispatcher->listener = null;
+
+        $this->clock->modify('+1 minute');
+
+        self::assertSame(['1', '3'], $preorders->cancel('deck'));
+        self::assertEquals([new PreorderCancelled('1', 'deck', $cancelledAt), new PreorderCancelled('3', 'deck', $cancelledAt)], $this->dispatcher->events);
+        self::assertCount(3, array_filter($this->billing->calls, static fn (string $call): bool => str_starts_with($call, 'cancel ')));
+        self::assertSame([], $preorders->cancel('deck'));
+    }
+
+    public function testACancellationNotConfirmedIsToldAgainAfterTheRetryTime(): void
+    {
+        $preorders = $this->told('1');
+        self::assertSame(['1'], $preorders->cancel('deck'));
+
+        $this->clock->modify('+1 hour -1 second');
+        self::assertSame([], $preorders->cancel('deck'));
+
+        $this->clock->modify('+1 second');
+        self::assertSame(['1'], $preorders->cancel('deck'));
+
+        self::assertNull($preorders->confirmCancellation('1')->cancellationDueAt());
+        self::assertFalse($preorders->confirmCancellation('1')->awaitsCancellationNotice());
+
+        $this->clock->modify('+1 day');
+        self::assertSame([], $preorders->cancel('deck'));
+    }
+
+    public function testAProcessStoppedBeforeTheNoticeLeavesItToTheNextCall(): void
+    {
+        $preorders = $this->told('1');
+        $stopped = $this->store->findPreorder('1');
+        self::assertNotNull($stopped);
+        $stopped->cancel($this->clock->now());
+
+        $this->store->savePreorder($stopped);
+        $this->dispatcher->events = [];
+
+        self::assertSame(['1'], $preorders->cancel('deck'));
+        self::assertEquals([new PreorderCancelled('1', 'deck', $this->clock->now())], $this->dispatcher->events);
+    }
+
+    public function testACancellationThatKeepsFailingDoesNotHoldTheOtherPreorders(): void
+    {
+        $preorders = $this->told('1', '2');
+        $told = [];
+        $this->dispatcher->listener = static function (object $event) use ($preorders, &$told): void {
+            if ($event instanceof PreorderCancelled) {
+                $told[] = $event->orderNumber;
+                '1' === $event->orderNumber ? throw new RuntimeException('Refused.') : $preorders->confirmCancellation($event->orderNumber);
+            }
+        };
+
+        for ($run = 0; $run < 3; ++$run) {
+            try {
+                $preorders->cancel('deck', 1);
+            } catch (Throwable) {
+                // Only who is told matters here.
+            }
+        }
+
+        self::assertSame(['1', '2', '1'], $told);
+    }
+
+    public function testACancellationConfirmedByAListenerIsNotToldAgainWhenAnotherFails(): void
+    {
+        $preorders = $this->told('1');
+        $this->dispatcher->listener = static function (object $event) use ($preorders): void {
+            if ($event instanceof PreorderCancelled) {
+                $preorders->confirmCancellation($event->orderNumber);
+
+                throw new RuntimeException('Failed after the refund.');
+            }
+        };
+
+        try {
+            $preorders->cancel('deck');
+            self::fail('The failure of the listener was hidden.');
+        } catch (RuntimeException $runtimeException) {
+            self::assertSame('Failed after the refund.', $runtimeException->getMessage());
+        }
+
+        self::assertSame([], $preorders->cancel('deck'));
+    }
+
+    public function testACancellationConfirmedMeanwhileIsNotToldAgain(): void
+    {
+        $preorders = $this->told('1', '2', '3');
+        $preorders->cancel('deck');
+
+        $this->clock->modify('+1 hour');
+        $told = [];
+        $this->dispatcher->listener = static function (object $event) use ($preorders, &$told): void {
+            if ($event instanceof PreorderCancelled) {
+                $told[] = $event->orderNumber;
+
+                if ('1' === $event->orderNumber) {
+                    $preorders->confirmCancellation('2');
+                }
+            }
+        };
+        $preorders->cancel('deck');
+
+        self::assertSame(['1', '3'], $told);
+    }
+
+    public function testOnlyACancelledPreorderHasItsCancellationConfirmed(): void
+    {
+        $preorders = $this->told('1');
+
+        $this->expectExceptionObject(PreorderRefused::preorder('1', PreorderState::Open, 'have its cancellation confirmed'));
+        $preorders->confirmCancellation('1');
+    }
+
+    /**
+     * @return iterable<string, array{BillingOutcome, class-string<PreorderEvent>, PreorderState}>
+     */
+    public static function billings(): iterable
+    {
+        yield 'billed' => [BillingOutcome::Called, PreorderBilled::class, PreorderState::Billed];
+        yield 'lapsed' => [BillingOutcome::Unpaid, PreorderLapsed::class, PreorderState::Lapsed];
+    }
+
+    /**
+     * @param class-string<PreorderEvent> $told
+     */
+    #[DataProvider('billings')]
+    public function testTheBillingWhoseListenerFailedIsToldAgainAtTheNextCall(BillingOutcome $outcome, string $told, PreorderState $state): void
+    {
+        $preorders = $this->readyToBill($outcome, '1', '2', '3');
+        $failure = new RuntimeException('The payment provider is down.');
+        $this->dispatcher->listener = static function (object $event) use ($preorders, $failure): void {
+            if ($event instanceof PreorderEvent) {
+                match ($event->orderNumber) {
+                    '1' => throw $failure,
+                    '3' => throw new RuntimeException('Another failure.'),
+                    default => $preorders->confirmBilling($event->orderNumber),
+                };
+            }
+        };
+
+        try {
+            $preorders->release('deck');
+            self::fail('The failure of the listener was hidden.');
+        } catch (RuntimeException $runtimeException) {
+            self::assertSame($failure, $runtimeException);
+        }
+
+        $billedAt = $this->clock->now();
+        self::assertEquals([new $told('1', 'deck', $billedAt), new $told('2', 'deck', $billedAt), new $told('3', 'deck', $billedAt)], $this->dispatcher->events);
+
+        $this->dispatcher->events = [];
+        $this->dispatcher->listener = null;
+
+        $this->clock->modify('+1 minute');
+
+        self::assertSame(['1', '3'], $preorders->release('deck'));
+        self::assertEquals([new $told('1', 'deck', $billedAt), new $told('3', 'deck', $billedAt)], $this->dispatcher->events);
+        self::assertSame($state, $this->store->findPreorder('1')?->state());
+        self::assertCount(3, array_filter($this->billing->calls, static fn (string $call): bool => str_starts_with($call, 'bill ')));
+        self::assertSame([], $preorders->release('deck'));
+    }
+
+    /**
+     * @param class-string<PreorderEvent> $told
+     */
+    #[DataProvider('billings')]
+    public function testABillingNotConfirmedIsToldAgainAfterTheRetryTimeAndNeverOnceConfirmed(BillingOutcome $outcome, string $told, PreorderState $state): void
+    {
+        $preorders = $this->readyToBill($outcome, '1');
+        self::assertSame(['1'], $preorders->release('deck'));
+
+        $this->clock->modify('+1 hour -1 second');
+        self::assertSame([], $preorders->release('deck'));
+
+        $this->clock->modify('+1 second');
+        self::assertSame(['1'], $preorders->release('deck'));
+        self::assertSame([$told, $told], array_map(static fn (object $event): string => $event::class, $this->dispatcher->events));
+
+        self::assertSame($state, $this->store->findPreorder('1')?->state());
+        self::assertNull($preorders->confirmBilling('1')->billingDueAt());
+        self::assertFalse($preorders->confirmBilling('1')->awaitsBillingNotice());
+
+        $this->clock->modify('+1 day');
+        self::assertSame([], $preorders->release('deck'));
+    }
+
+    public function testAProcessStoppedBeforeTheBillingIsToldLeavesItToTheNextCall(): void
+    {
+        $preorders = $this->readyToBill(BillingOutcome::Called, '1');
+        $stopped = $this->store->findPreorder('1');
+        self::assertNotNull($stopped);
+        $stopped->bill($this->clock->now());
+
+        $this->store->savePreorder($stopped);
+
+        self::assertSame(['1'], $preorders->release('deck'));
+        self::assertEquals([new PreorderBilled('1', 'deck', $this->clock->now())], $this->dispatcher->events);
+        self::assertNotContains('bill 1 10:00', $this->billing->calls);
+    }
+
+    public function testABillingThatKeepsFailingDoesNotHoldTheOtherPreorders(): void
+    {
+        $preorders = $this->readyToBill(BillingOutcome::Called, '1', '2');
+        $told = [];
+        $this->dispatcher->listener = static function (object $event) use ($preorders, &$told): void {
+            if ($event instanceof PreorderBilled) {
+                $told[] = $event->orderNumber;
+                '1' === $event->orderNumber ? throw new RuntimeException('Refused.') : $preorders->confirmBilling($event->orderNumber);
+            }
+        };
+
+        for ($run = 0; $run < 3; ++$run) {
+            try {
+                $preorders->release('deck', 1);
+            } catch (Throwable) {
+                // Only who is told matters here.
+            }
+        }
+
+        self::assertSame(['1', '2', '1'], $told);
+    }
+
+    public function testANoticeThatKeepsFailingDoesNotHoldABillingToTellAgain(): void
+    {
+        $this->dispatcher->listener = null;
+        $preorders = $this->told('1', '2', '3');
+        $preorders->release('deck');
+        $preorders->confirmNotice('1');
+        $preorders->confirmNotice('2');
+
+        $this->clock->modify('+7 days');
+        self::assertSame(['3'], $preorders->release('deck'));
+        self::assertSame(['1', '2'], $preorders->release('deck'));
+
+        $this->clock->modify('+1 hour');
+        $failure = new RuntimeException('The address is refused.');
+        $told = [];
+        $this->dispatcher->listener = static function (object $event) use ($failure, &$told): never {
+            $told[] = [$event::class, $event instanceof PreorderEvent ? $event->orderNumber : null];
+
+            throw $event instanceof ReleaseNoticeDue ? $failure : new RuntimeException('The payment provider is down.');
+        };
+
+        try {
+            $preorders->release('deck', 1);
+            self::fail('The failure of the listener was hidden.');
+        } catch (RuntimeException $runtimeException) {
+            self::assertSame($failure, $runtimeException);
+        }
+
+        self::assertSame([[ReleaseNoticeDue::class, '3'], [PreorderBilled::class, '1']], $told);
+    }
+
+    public function testABillingConfirmedByAListenerIsNotToldAgainWhenAnotherFails(): void
+    {
+        $preorders = $this->readyToBill(BillingOutcome::Called, '1');
+        $this->dispatcher->listener = static function (object $event) use ($preorders): void {
+            if ($event instanceof PreorderBilled) {
+                $preorders->confirmBilling($event->orderNumber);
+
+                throw new RuntimeException('Failed after the charge.');
+            }
+        };
+
+        try {
+            $preorders->release('deck');
+            self::fail('The failure of the listener was hidden.');
+        } catch (RuntimeException $runtimeException) {
+            self::assertSame('Failed after the charge.', $runtimeException->getMessage());
+        }
+
+        self::assertSame([], $preorders->release('deck'));
+    }
+
+    public function testABillingConfirmedMeanwhileIsNotToldAgain(): void
+    {
+        $preorders = $this->readyToBill(BillingOutcome::Called, '1', '2', '3');
+        $preorders->release('deck');
+
+        $this->clock->modify('+1 hour');
+        $told = [];
+        $this->dispatcher->listener = static function (object $event) use ($preorders, &$told): void {
+            if ($event instanceof PreorderBilled) {
+                $told[] = $event->orderNumber;
+
+                if ('1' === $event->orderNumber) {
+                    $preorders->confirmBilling('2');
+                }
+            }
+        };
+        $preorders->release('deck');
+
+        self::assertSame(['1', '3'], $told);
+    }
+
+    public function testOnlyAPreorderBilledOrLapsedHasItsBillingConfirmed(): void
+    {
+        $preorders = $this->told('1');
+
+        $this->expectExceptionObject(PreorderRefused::preorder('1', PreorderState::Open, 'have its billing confirmed'));
+        $preorders->confirmBilling('1');
+    }
+
+    /**
+     * The pre-orders of a release out, their notices confirmed and the notice period over, no event kept.
+     */
+    private function readyToBill(BillingOutcome $outcome, string ...$numbers): Preorders
+    {
+        $preorders = $this->told(...$numbers);
+        $preorders->release('deck');
+
+        foreach ($numbers as $number) {
+            $preorders->confirmNotice($number);
+            $this->billing->outcomes[$number] = $outcome;
+        }
+
+        $this->clock->modify('+7 days');
+        $this->dispatcher->events = [];
+
+        return $preorders;
+    }
+
     public function testAReleaseOutIsNotGivenUp(): void
     {
         $this->preorders->announce('deck', new DateTimeImmutable('2027-03-01 UTC'));
@@ -369,7 +730,7 @@ final class PreordersTest extends TestCase
 
     public function testWithoutADispatcherNothingIsTold(): void
     {
-        $preorders = new Preorders($this->store, $this->billing, $this->clock, noticePeriod: new DateInterval('PT0S'));
+        $preorders = new Preorders($this->store, $this->billing, new DirectUnitOfWork(), $this->clock, noticePeriod: new DateInterval('PT0S'));
         $preorders->announce('deck', new DateTimeImmutable('2027-03-01 UTC'));
         $preorders->postpone('deck', new DateTimeImmutable('2027-04-01 UTC'));
         $preorders->place(Orders::placed('1'), 'deck', Deposit::none());
@@ -377,6 +738,8 @@ final class PreordersTest extends TestCase
         $preorders->withdraw('2');
 
         $this->billing->outcomes = ['1' => BillingOutcome::Unpaid];
+        $preorders->release('deck');
+        $preorders->confirmNotice('1');
         $preorders->release('deck');
         $preorders->announce('other', new DateTimeImmutable('2027-03-01 UTC'));
         $preorders->place(Orders::placed('3'), 'other', Deposit::none());
@@ -418,7 +781,7 @@ final class PreordersTest extends TestCase
 
     public function testTheBalanceWaitsForTheNoticePeriod(): void
     {
-        $preorders = new Preorders($this->store, $this->billing, $this->clock, $this->dispatcher, new DateInterval('P1D'));
+        $preorders = new Preorders($this->store, $this->billing, new DirectUnitOfWork(), $this->clock, $this->dispatcher, new DateInterval('P1D'));
         $preorders->announce('deck', new DateTimeImmutable('2027-03-01 UTC'));
         $preorders->place(Orders::placed('1'), 'deck', Deposit::none());
 
@@ -439,16 +802,156 @@ final class PreordersTest extends TestCase
         self::assertSame(PreorderState::Withdrawn, $this->store->findPreorder('2')?->state());
     }
 
-    public function testWithoutADispatcherThePreordersAreToldAndBilledAllTheSame(): void
+    public function testWithoutADispatcherThePreordersWaitForAConfirmationByHand(): void
     {
-        $preorders = new Preorders($this->store, $this->billing, $this->clock, noticePeriod: new DateInterval('PT0S'));
+        $preorders = new Preorders($this->store, $this->billing, new DirectUnitOfWork(), $this->clock, noticePeriod: new DateInterval('PT0S'));
         $preorders->announce('deck', new DateTimeImmutable('2027-03-01 UTC'));
         $preorders->place(Orders::placed('1'), 'deck', Deposit::none());
 
         self::assertSame(['1'], $preorders->release('deck'));
+        self::assertSame([], $preorders->release('deck'));
+
+        self::assertEquals($this->clock->now(), $preorders->confirmNotice('1')->noticedAt());
         self::assertSame(['1'], $preorders->release('deck'));
         self::assertSame(PreorderState::Billed, $this->store->findPreorder('1')?->state());
         self::assertSame([], $this->dispatcher->events);
+    }
+
+    public function testNoBalanceIsCalledWhenTheListenerOfTheNoticeFailed(): void
+    {
+        $preorders = $this->told('1', '2', '3');
+        $failure = new RuntimeException('The mail server is down.');
+        $asked = [];
+        $this->dispatcher->listener = static function (object $event) use ($preorders, $failure, &$asked): void {
+            if (!$event instanceof ReleaseNoticeDue) {
+                return;
+            }
+
+            $asked[] = $event->orderNumber;
+            match ($event->orderNumber) {
+                '1' => throw $failure,
+                '3' => throw new RuntimeException('Another failure.'),
+                default => $preorders->confirmNotice($event->orderNumber),
+            };
+        };
+
+        try {
+            $preorders->release('deck');
+            self::fail('The failure of the listener was hidden.');
+        } catch (RuntimeException $runtimeException) {
+            self::assertSame($failure, $runtimeException);
+        }
+
+        self::assertSame(['1', '2', '3'], $asked);
+        self::assertNull($this->store->findPreorder('1')?->noticeRequestedAt());
+
+        // The listener works again: the notices that failed are asked for at the very next run.
+        $asked = [];
+        $this->dispatcher->listener = static function (object $event) use (&$asked): void {
+            $asked[] = $event instanceof ReleaseNoticeDue ? $event->orderNumber : $event::class;
+        };
+        self::assertSame(['1', '3'], $preorders->release('deck'));
+        self::assertSame(['1', '3'], $asked);
+
+        $preorders->confirmNotice('1');
+        $this->clock->modify('+7 days');
+        self::assertSame(['3'], $preorders->release('deck'));
+        self::assertSame(['1', '2'], $preorders->release('deck'));
+        self::assertSame(PreorderState::Open, $this->store->findPreorder('3')?->state());
+    }
+
+    public function testANoticeNotConfirmedIsAskedForAgainAndItsPeriodStartsAtTheConfirmation(): void
+    {
+        $this->dispatcher->listener = null;
+        $preorders = $this->told('1');
+
+        self::assertSame(['1'], $preorders->release('deck'));
+        self::assertEquals($this->clock->now(), $this->store->findPreorder('1')?->noticeRequestedAt());
+
+        $this->clock->modify('+1 hour -1 second');
+        self::assertSame([], $preorders->release('deck'));
+
+        $this->clock->modify('+1 second');
+        self::assertSame(['1'], $preorders->release('deck'));
+        self::assertSame([], $preorders->release('deck'));
+        self::assertCount(2, array_filter($this->dispatcher->events, static fn (object $event): bool => $event instanceof ReleaseNoticeDue));
+
+        $this->clock->modify('+7 days');
+        self::assertSame(['1'], $preorders->release('deck'));
+        self::assertSame(PreorderState::Open, $this->store->findPreorder('1')?->state());
+
+        $preorders->confirmNotice('1');
+        $this->clock->modify('+7 days -1 second');
+        self::assertSame([], $preorders->release('deck'));
+
+        $this->clock->modify('+1 second');
+        self::assertSame(['1'], $preorders->release('deck'));
+        self::assertSame(PreorderState::Billed, $this->store->findPreorder('1')?->state());
+        self::assertSame('PT1H', Preorders::DEFAULT_NOTICE_RETRY);
+    }
+
+    public function testASecondConfirmationChangesNothing(): void
+    {
+        $preorders = $this->told('1', '2');
+        $preorders->release('deck');
+
+        $noticedAt = $this->store->findPreorder('1')?->noticedAt();
+        $preorders->withdraw('2');
+
+        $this->clock->modify('+1 day');
+
+        self::assertEquals($noticedAt, $preorders->confirmNotice('1')->noticedAt());
+        self::assertSame(PreorderState::Withdrawn, $preorders->confirmNotice('2')->state());
+    }
+
+    public function testAPreorderWithdrawnByTheListenerThatFailsStaysWithdrawn(): void
+    {
+        $preorders = $this->told('1');
+        $this->dispatcher->listener = static function (object $event) use ($preorders): void {
+            if ($event instanceof ReleaseNoticeDue) {
+                $preorders->withdraw($event->orderNumber);
+
+                throw new RuntimeException('Failed after the withdrawal.');
+            }
+        };
+
+        try {
+            $preorders->release('deck');
+            self::fail('The failure of the listener was hidden.');
+        } catch (RuntimeException $runtimeException) {
+            self::assertSame('Failed after the withdrawal.', $runtimeException->getMessage());
+        }
+
+        self::assertSame(PreorderState::Withdrawn, $this->store->findPreorder('1')?->state());
+    }
+
+    public function testNoNoticeIsConfirmedBeforeTheReleaseIsOut(): void
+    {
+        $preorders = $this->told('1');
+
+        $this->expectExceptionObject(PreorderRefused::release('deck', ReleaseState::Announced, 'have its notices confirmed'));
+        $preorders->confirmNotice('1');
+    }
+
+    public function testTheTimeBeforeANoticeIsAskedForAgainIsPositive(): void
+    {
+        $this->expectExceptionObject(InvalidPreorder::because('The time before a notice is asked for again is positive.'));
+        new Preorders($this->store, $this->billing, new DirectUnitOfWork(), $this->clock, noticeRetry: new DateInterval('PT0S'));
+    }
+
+    /**
+     * The pre-orders of a release, with the notice period and the retry time of the bundle's defaults.
+     */
+    private function told(string ...$numbers): Preorders
+    {
+        $preorders = new Preorders($this->store, $this->billing, new DirectUnitOfWork(), $this->clock, $this->dispatcher);
+        $preorders->announce('deck', new DateTimeImmutable('2027-03-01 UTC'));
+
+        foreach ($numbers as $number) {
+            $preorders->place(Orders::placed($number), 'deck', Deposit::none());
+        }
+
+        return $preorders;
     }
 
     public function testEveryBuyerIsToldBeforeAnyBalance(): void
@@ -477,16 +980,17 @@ final class PreordersTest extends TestCase
         $period->invert = 1;
 
         $this->expectExceptionObject(InvalidPreorder::because('The notice period before the balance is called cannot be negative.'));
-        new Preorders($this->store, $this->billing, $this->clock, $this->dispatcher, $period);
+        new Preorders($this->store, $this->billing, new DirectUnitOfWork(), $this->clock, $this->dispatcher, $period);
     }
 
     public function testTheBalanceWaitsAWeekByDefault(): void
     {
-        $preorders = new Preorders($this->store, $this->billing, $this->clock);
+        $preorders = new Preorders($this->store, $this->billing, new DirectUnitOfWork(), $this->clock);
         $preorders->announce('deck', new DateTimeImmutable('2027-03-01 UTC'));
         $preorders->place(Orders::placed('1'), 'deck', Deposit::none());
 
         self::assertSame(['1'], $preorders->release('deck'));
+        $preorders->confirmNotice('1');
 
         $this->clock->modify('+7 days -1 second');
         self::assertSame([], $preorders->release('deck'));
@@ -694,7 +1198,7 @@ final class PreordersTest extends TestCase
 
     public function testTheReminderIntervalAndLeadAreChosen(): void
     {
-        $preorders = new Preorders($this->store, $this->billing, $this->clock, $this->dispatcher, reminderInterval: new DateInterval('P1D'), reminderLead: new DateInterval('PT0S'));
+        $preorders = new Preorders($this->store, $this->billing, new DirectUnitOfWork(), $this->clock, $this->dispatcher, reminderInterval: new DateInterval('P1D'), reminderLead: new DateInterval('PT0S'));
         $preorders->announce('deck', new DateTimeImmutable('2027-03-01 UTC'), new DateTimeImmutable('2026-12-05 10:00:00 UTC'));
         $preorders->place(Orders::placed('1'), 'deck', Deposit::none());
 
@@ -703,7 +1207,7 @@ final class PreordersTest extends TestCase
         $this->clock->modify('2026-12-05 09:59:59');
         self::assertSame([], $preorders->remind('deck'));
 
-        $lead = new Preorders($this->store, $this->billing, $this->clock, reminderInterval: new DateInterval('P1D'), reminderLead: new DateInterval('PT1S'));
+        $lead = new Preorders($this->store, $this->billing, new DirectUnitOfWork(), $this->clock, reminderInterval: new DateInterval('P1D'), reminderLead: new DateInterval('PT1S'));
         self::assertSame(['1'], $lead->remind('deck'));
         self::assertSame([], $lead->remind('deck'));
         self::assertSame([], $this->dispatcher->events);
@@ -726,7 +1230,7 @@ final class PreordersTest extends TestCase
     public function testTheRemindersRunDryAndStartBeforeTheLock(DateInterval $interval, DateInterval $lead, string $message): void
     {
         $this->expectExceptionObject(InvalidPreorder::because($message));
-        new Preorders($this->store, $this->billing, $this->clock, reminderInterval: $interval, reminderLead: $lead);
+        new Preorders($this->store, $this->billing, new DirectUnitOfWork(), $this->clock, reminderInterval: $interval, reminderLead: $lead);
     }
 
     public function testRemindersComeInBatches(): void
