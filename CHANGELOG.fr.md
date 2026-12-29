@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=fd96bac6817d0a56c47af6053ff14af0e65cbcc5e16a7e6842fa0fd63313f978 -->
+<!-- phil-dev source-sha256=8aacafeeeace3b51ebbee7041bc8dc74b7a90930ed5809ab83570c7e30fba604 -->
 # Journal des modifications
 
 [English](CHANGELOG.md)
@@ -6,6 +6,35 @@
 Tous les changements notables de `phil/preorders-bundle` seront consignés dans ce fichier.
 
 Les mises à jour devraient suivre les principes de [Keep a CHANGELOG](https://keepachangelog.com/).
+
+## 0.5.0-alpha - 2026-12-29
+
+### Sécurité
+
+- Demande `phil/commerce-bundle` 0.8, et n'accepte plus les versions antérieures, où MySQL et MariaDB prenaient l'une pour
+  l'autre deux commandes dont les numéros diffèrent par la casse. Exécutez sa migration sur MySQL et MariaDB.
+
+### Ajouté
+
+- `PreorderFailures` : donné à chaque appel de `Preorders::release()` ou `cancel()` d'un passage, il recueille ce qui a
+  échoué au lieu de le lever.
+- Chaque précommande qui échoue est inscrite au journal, dans le canal `phil_preorders`.
+
+### Modifié
+
+- La documentation prélève le solde par `OffSessionCharges` de `phil/commerce-bundle`, une fois par clé, au lieu d'une
+  ligne à vous.
+- `phil:preorders:release` énumère les précommandes qui ont échoué et sort en erreur à la fin du passage, au lieu de
+  laisser passer la première exception.
+- Un avis de sortie qui échoue ne retient que le solde de sa précommande.
+- Accepte `phil/ddd-bundle` 0.6, la version mineure qu'ouvre sa branche principale, ainsi que 0.5.
+
+### Corrigé
+
+- Une précommande dont le solde ne pouvait pas être appelé, parce qu'un écouteur de `BalanceCalled` levait une exception
+  par exemple, arrêtait la commande au même endroit à chaque passage : les suivantes n'étaient jamais facturées, et les
+  précommandes non confirmées jamais annoncées de nouveau. Le passage continue maintenant, et remet à neuf le
+  gestionnaire d'entités que Doctrine a fermé. `--cancel` fait de même.
 
 ## 0.4.0-alpha - 2026-12-26
 
