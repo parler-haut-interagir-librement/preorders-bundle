@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=8aacafeeeace3b51ebbee7041bc8dc74b7a90930ed5809ab83570c7e30fba604 -->
+<!-- phil-dev source-sha256=51a2d71cfa718c37fd785e6d7fb30842b6ce26819b4cc68a67a4fe4f5e343fcc -->
 # Journal des modifications
 
 [English](CHANGELOG.md)
@@ -6,6 +6,13 @@
 Tous les changements notables de `phil/preorders-bundle` seront consignés dans ce fichier.
 
 Les mises à jour devraient suivre les principes de [Keep a CHANGELOG](https://keepachangelog.com/).
+
+## 0.5.1-alpha - 2027-01-01
+
+### Modifié
+
+- Accepte `phil/ddd-bundle` 0.7, la version mineure qu'ouvre sa branche principale, ainsi que 0.5 et 0.6.
+- Accepte `phil/commerce-bundle` 0.9, la version mineure qu'ouvre sa branche principale, ainsi que 0.8.
 
 ## 0.5.0-alpha - 2026-12-29
 
